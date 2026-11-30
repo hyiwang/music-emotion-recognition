@@ -57,12 +57,14 @@ if mel_mean is None:
     mel_mean, mel_std = compute_mel_stats(train_audio_paths, build_transform())
     save_mel_stats(MEL_STATS_PATH, mel_mean, mel_std)
 
-data_transform = build_transform((mel_mean, mel_std))
+train_transform = build_transform((mel_mean, mel_std), augment=True)
+test_transform = build_transform((mel_mean, mel_std))
 print(f"Per-band normalization: {N_MELS} bands, "
       f"mean {mel_mean.mean():.1f} dB, std {mel_std.mean():.1f} dB")
+print("SpecAugment: 2x FrequencyMask(20) + 2x TimeMask(80), training split only")
 
-train_dataset = DEAMDataset(audio_paths=train_audio_paths, labels=labels, transform=data_transform)
-test_dataset = DEAMDataset(audio_paths=test_audio_paths, labels=labels, transform=data_transform)
+train_dataset = DEAMDataset(audio_paths=train_audio_paths, labels=labels, transform=train_transform)
+test_dataset = DEAMDataset(audio_paths=test_audio_paths, labels=labels, transform=test_transform)
 print(f"Train dataset size: {len(train_dataset)}, Test dataset size: {len(test_dataset)}")
 
 train_dataloader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)

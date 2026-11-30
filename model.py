@@ -10,14 +10,17 @@ class RNN(nn.Module):
             hidden_size=hidden_size,
             num_layers=num_layers,
             batch_first=True,
-            bidirectional=True
+            bidirectional=True,
+            dropout=0.2
         )
 
         self.pool = nn.AdaptiveAvgPool1d(num_labels)
 
         self.fc = nn.Sequential(
+            nn.Dropout(0.3),
             nn.Linear(hidden_size * 2, hidden_size),
             nn.ReLU(),
+            nn.Dropout(0.2),
             nn.Linear(hidden_size, output_dim),
         )
 

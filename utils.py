@@ -53,8 +53,36 @@ class NormalizeMel(nn.Module):
     def forward(self, x):
         return (x - self.mean) / (self.std + self.eps)
 
+class SpecAugment(nn.Module):
+    """SpecAugment：随机遮挡若干 mel 频带和时间片。
+
+    遮挡值固定为 0，所以必须放在 NormalizeMel 之后
+    （归一化后 0 表示该频带的均值）。只在训练时启用。
+    """
+
+    def __init__(self, freq_mask_param=20, time_mask_param=80,
+                 n_freq_masks=2, n_time_masks=2):
+        super().__init__()
+        self.freq_masks = nn.ModuleList(
+            [transforms.FrequencyMasking(freq_mask_param=freq_mask_param)
+             for _ in range(n_freq_masks)]
+        )
+        self.time_masks = nn.ModuleList(
+            [transforms.TimeMasking(time_mask_param=time_mask_param)
+             for _ in range(n_time_masks)]
+        )
+
+    def forward(self, x):
+        for m in self.freq_masks:
+            x = m(x)
+        for m in self.time_masks:
+            x = m(x)
+        return x
+
 def build_transform(mel_stats=None, start_time=None, duration=None,
-                    orig_freq=ORIGINAL_SAMPLE_RATE):
+                    orig_freq=ORIGINAL_SAMPLE_RATE, augment=False,
+                    freq_mask_param=20, time_mask_param=80,
+                    n_freq_masks=2, n_time_masks=2):
     """构造训练、测试、推理共用的音频预处理流水线。
 
     Args:
@@ -63,6 +91,9 @@ def build_transform(mel_stats=None, start_time=None, duration=None,
         duration: 截取时长（秒），默认 30s。
         orig_freq: 输入音频的采样率。训练/测试假设 44.1kHz；
             推理时可传入文件真实采样率。
+        augment: 是否加 SpecAugment；只应该在训练集上设 True。
+        freq_mask_param / time_mask_param: 单次遮挡的频带数 / 帧数上限。
+        n_freq_masks / n_time_masks: 每种遮挡的个数。
     """
     if start_time is None:
         start_time = LABEL_START_TIME
@@ -80,6 +111,13 @@ def build_transform(mel_stats=None, start_time=None, duration=None,
     ]
     if mel_stats is not None:
         steps.append(NormalizeMel(*mel_stats))
+    if augment:
+        if mel_stats is None:
+            raise ValueError("augment=True 时必须先做 NormalizeMel（mel_stats 不能为空）")
+        steps.append(SpecAugment(freq_mask_param=freq_mask_param,
+                                 time_mask_param=time_mask_param,
+                                 n_freq_masks=n_freq_masks,
+                                 n_time_masks=n_time_masks))
     return nn.Sequential(*steps)
 
 @torch.no_grad()
