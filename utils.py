@@ -1,359 +1,222 @@
-import torch
-from torch import nn
-import torchaudio
-from torchaudio import transforms
-from torch.utils.data import Dataset, DataLoader
+"""MERT 原始波形数据流水线、DEAM 标签读取和绘图工具。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, Optional
+
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from matplotlib import pyplot as plt
-from tqdm.auto import tqdm
-from typing import Dict, List
-from pathlib import Path
+import torch
+import torchaudio
+from torch import nn
+from torch.utils.data import Dataset
 
-from config import *
+from config import (
+    LABEL_INTERVAL,
+    LABEL_START_TIME,
+    MERT_SAMPLE_RATE,
+    PADTRIM_TIME,
+)
 
-class ToMono(nn.Module):
-    def __init__(self):
+
+class WaveformPreprocessor(nn.Module):
+    """单声道、重采样、截取/补齐和峰值归一化。
+
+    MERT 不需要 MelSpectrogram 或 mel_stats。原始波形会直接送入 Conv1D。
+    random_crop=True 时用于预训练的固定长度随机片段；否则保留从
+    start_time 开始的固定窗口，供情感回归和推理使用。
+    """
+
+    def __init__(
+        self,
+        sample_rate: int = MERT_SAMPLE_RATE,
+        start_time: float = LABEL_START_TIME,
+        duration: float = PADTRIM_TIME,
+        random_crop: bool = False,
+        peak_normalize: bool = True,
+    ):
         super().__init__()
+        self.sample_rate = sample_rate
+        self.start_time = start_time
+        self.duration = duration
+        self.random_crop = random_crop
+        self.peak_normalize = peak_normalize
 
-    def forward(self, waveform):
+    def forward(
+        self,
+        waveform: torch.Tensor,
+        original_sample_rate: Optional[int] = None,
+    ) -> torch.Tensor:
+        if original_sample_rate is None:
+            original_sample_rate = self.sample_rate
+        if waveform.ndim != 2:
+            raise ValueError(f"waveform 应为 (C, N)，实际为 {tuple(waveform.shape)}")
+
         if waveform.shape[0] > 1:
-            waveform = torch.mean(waveform, dim=0, keepdim=True)
+            waveform = waveform.mean(dim=0, keepdim=True)
+        waveform = waveform.to(torch.float32)
+
+        if original_sample_rate != self.sample_rate:
+            waveform = torchaudio.functional.resample(
+                waveform,
+                orig_freq=original_sample_rate,
+                new_freq=self.sample_rate,
+            )
+
+        required_samples = int(round(self.duration * self.sample_rate))
+        if waveform.shape[1] < required_samples:
+            waveform = torch.nn.functional.pad(
+                waveform, (0, required_samples - waveform.shape[1])
+            )
+
+        if self.random_crop:
+            max_start = waveform.shape[1] - required_samples
+            start = int(torch.randint(max_start + 1, (1,)).item())
+        else:
+            start = int(round(self.start_time * self.sample_rate))
+            # 起点超出音频时从末尾开始之前补静音；更常见的情况是音频足够，
+            # 这里只做防御性处理。
+            if start >= waveform.shape[1]:
+                waveform = torch.nn.functional.pad(
+                    waveform, (0, start - waveform.shape[1] + required_samples)
+                )
+            max_start = waveform.shape[1] - required_samples
+            start = max(0, min(start, max_start))
+
+        waveform = waveform[:, start : start + required_samples]
+        if self.peak_normalize:
+            peak = waveform.abs().amax().clamp_min(1e-8)
+            waveform = waveform / peak
         return waveform
 
-class PadTrim(nn.Module):
-    def __init__(self, start_pos, max_len):
-        super().__init__()
-        self.start_pos = start_pos
-        self.max_len = max_len
-        self.end_pos = start_pos + max_len
 
-    def forward(self, waveform):
-        # shape[0]是声道数
-        pad_amount = self.end_pos - waveform.shape[1]
-        if waveform.shape[1] < self.end_pos:
-            waveform = nn.functional.pad(waveform, (0, pad_amount))
+class DEAMPretrainDataset(Dataset):
+    """无标签 DEAM 音频；每次读取时随机裁剪一个固定长度片段。"""
 
-        waveform = waveform[:, self.start_pos : self.end_pos]
-        return waveform
-
-class NormalizeMel(nn.Module):
-    """按 mel 频带做标准化：x' = (x - mean) / std。
-
-    mean/std 是在训练集上统计出的、形状为 (n_mels,) 的常数。
-    输入形状 (B, n_mels, T) 或 (1, n_mels, T)，输出形状不变。
-    """
-
-    def __init__(self, mean, std, eps=1e-6):
-        super().__init__()
-        self.register_buffer("mean", torch.as_tensor(mean, dtype=torch.float32).view(1, -1, 1))
-        self.register_buffer("std", torch.as_tensor(std, dtype=torch.float32).view(1, -1, 1))
-        self.eps = eps
-
-    def forward(self, x):
-        return (x - self.mean) / (self.std + self.eps)
-
-class SpecAugment(nn.Module):
-    """SpecAugment：随机遮挡若干 mel 频带和时间片。
-
-    遮挡值固定为 0，所以必须放在 NormalizeMel 之后
-    （归一化后 0 表示该频带的均值）。只在训练时启用。
-    """
-
-    def __init__(self, freq_mask_param=20, time_mask_param=80,
-                 n_freq_masks=2, n_time_masks=2):
-        super().__init__()
-        self.freq_masks = nn.ModuleList(
-            [transforms.FrequencyMasking(freq_mask_param=freq_mask_param)
-             for _ in range(n_freq_masks)]
-        )
-        self.time_masks = nn.ModuleList(
-            [transforms.TimeMasking(time_mask_param=time_mask_param)
-             for _ in range(n_time_masks)]
+    def __init__(
+        self,
+        audio_paths,
+        sample_rate: int = MERT_SAMPLE_RATE,
+        crop_seconds: float = 5.0,
+    ):
+        self.audio_paths = [Path(path) for path in audio_paths]
+        self.preprocessor = WaveformPreprocessor(
+            sample_rate=sample_rate,
+            duration=crop_seconds,
+            random_crop=True,
         )
 
-    def forward(self, x):
-        for m in self.freq_masks:
-            x = m(x)
-        for m in self.time_masks:
-            x = m(x)
-        return x
+    def __getitem__(self, index: int) -> torch.Tensor:
+        path = self.audio_paths[index]
+        waveform, sample_rate = torchaudio.load(path)
+        return self.preprocessor(waveform, sample_rate)
 
-def build_transform(mel_stats=None, start_time=None, duration=None,
-                    orig_freq=ORIGINAL_SAMPLE_RATE, augment=False,
-                    freq_mask_param=20, time_mask_param=80,
-                    n_freq_masks=2, n_time_masks=2):
-    """构造训练、测试、推理共用的音频预处理流水线。
-
-    Args:
-        mel_stats: (mean, std) 每个 mel 频带的统计量；None 表示不做标准化。
-        start_time: 截取起点（秒），默认与训练一致（15.0s）。
-        duration: 截取时长（秒），默认 30s。
-        orig_freq: 输入音频的采样率。训练/测试假设 44.1kHz；
-            推理时可传入文件真实采样率。
-        augment: 是否加 SpecAugment；只应该在训练集上设 True。
-        freq_mask_param / time_mask_param: 单次遮挡的频带数 / 帧数上限。
-        n_freq_masks / n_time_masks: 每种遮挡的个数。
-    """
-    if start_time is None:
-        start_time = LABEL_START_TIME
-    if duration is None:
-        duration = PADTRIM_TIME
-
-    steps = [
-        ToMono(),
-        transforms.Resample(orig_freq=orig_freq, new_freq=SAMPLE_RATE),
-        PadTrim(start_pos=int(SAMPLE_RATE * start_time),
-                max_len=int(SAMPLE_RATE * duration)),
-        transforms.MelSpectrogram(sample_rate=SAMPLE_RATE, n_fft=N_FFT,
-                                  hop_length=HOP_LENGTH, n_mels=N_MELS),
-        transforms.AmplitudeToDB(),
-    ]
-    if mel_stats is not None:
-        steps.append(NormalizeMel(*mel_stats))
-    if augment:
-        if mel_stats is None:
-            raise ValueError("augment=True 时必须先做 NormalizeMel（mel_stats 不能为空）")
-        steps.append(SpecAugment(freq_mask_param=freq_mask_param,
-                                 time_mask_param=time_mask_param,
-                                 n_freq_masks=n_freq_masks,
-                                 n_time_masks=n_time_masks))
-    return nn.Sequential(*steps)
-
-@torch.no_grad()
-def compute_mel_stats(audio_paths, base_transform):
-    """遍历训练集，统计每个 mel 频带的均值和标准差。
-
-    base_transform 必须是“不含 NormalizeMel”的流水线。
-    返回 (mean, std)，形状均为 (n_mels,)。
-    """
-    total = torch.zeros(N_MELS, dtype=torch.float64)
-    total_sq = torch.zeros(N_MELS, dtype=torch.float64)
-    n_frames = 0
-
-    for path in tqdm(audio_paths, desc="mel stats"):
-        waveform, _ = torchaudio.load(path)
-        mel = base_transform(waveform)          # (1, n_mels, T)
-        total += mel.sum(dim=(0, 2)).double()
-        total_sq += mel.double().pow(2).sum(dim=(0, 2))
-        n_frames += mel.shape[-1]
-
-    mean = total / n_frames
-    std = (total_sq / n_frames - mean.pow(2)).clamp_min(1e-8).sqrt()
-    return mean.float(), std.float()
-
-def save_mel_stats(path, mean, std, start_time=LABEL_START_TIME, duration=PADTRIM_TIME):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"mean": mean, "std": std, "n_mels": N_MELS,
-                "sample_rate": SAMPLE_RATE,
-                "start_time": start_time, "duration": duration}, path)
-    print(f"Saved mel stats to: {path}")
-
-def load_mel_stats(path):
-    path = Path(path)
-    if not path.exists():
-        raise FileNotFoundError(
-            f"Mel stats not found: {path}. Run train.py first to generate it."
-        )
-    data = torch.load(path, map_location="cpu")
-    expected = {"n_mels": N_MELS, "sample_rate": SAMPLE_RATE,
-                "start_time": LABEL_START_TIME, "duration": PADTRIM_TIME}
-    stale = {k: (data.get(k), v) for k, v in expected.items() if data.get(k) != v}
-    if stale:
-        detail = ", ".join(f"{k}: file={a}, expected={b}" for k, (a, b) in stale.items())
-        raise ValueError(
-            f"{path} does not match the current preprocessing ({detail}). "
-            f"Delete it and rerun train.py."
-        )
-    return data["mean"], data["std"]
-
-class DEAMDataset(Dataset):
-    def __init__(self, audio_paths, labels, transform=None):
-        self.audio_paths = audio_paths
-        self.labels = labels
-        self.transform = transform
-
-    def __getitem__(self, index):
-        audio_path = self.audio_paths[index]
-        song_id = int(audio_path.stem)
-        waveform, sample_rate = torchaudio.load(audio_path)
-
-        if self.transform:
-            waveform = self.transform(waveform)
-
-        label = self.labels[song_id]
-        return waveform, label
-
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.audio_paths)
 
-def read_label_csv(arousal_path, valence_path):
-    arousal_df = pd.read_csv(arousal_path, index_col='song_id')
-    valence_df = pd.read_csv(valence_path, index_col='song_id')
 
-    target_cols = [f'sample_{ms}ms' for ms in range(15000, 44500 + 1, 500)]
+class DEAMWaveformDataset(Dataset):
+    """DEAM 动态情感回归数据集，返回原始波形和 (60, 2) 标签。"""
 
-    labels = {}
+    def __init__(
+        self,
+        audio_paths,
+        labels: Dict[int, np.ndarray],
+        sample_rate: int = MERT_SAMPLE_RATE,
+        start_time: float = LABEL_START_TIME,
+        duration: float = PADTRIM_TIME,
+    ):
+        self.audio_paths = [Path(path) for path in audio_paths]
+        self.labels = labels
+        self.preprocessor = WaveformPreprocessor(
+            sample_rate=sample_rate,
+            start_time=start_time,
+            duration=duration,
+            random_crop=False,
+        )
+
+    def __getitem__(self, index: int):
+        path = self.audio_paths[index]
+        waveform, sample_rate = torchaudio.load(path)
+        waveform = self.preprocessor(waveform, sample_rate)
+        label = torch.as_tensor(self.labels[int(path.stem)], dtype=torch.float32)
+        return waveform, label
+
+    def __len__(self) -> int:
+        return len(self.audio_paths)
+
+
+def read_label_csv(arousal_path, valence_path) -> Dict[int, np.ndarray]:
+    """读取 DEAM 的 60 个动态标签点，并堆叠为 (60, Arousal/Valence)。"""
+
+    arousal_df = pd.read_csv(arousal_path, index_col="song_id")
+    valence_df = pd.read_csv(valence_path, index_col="song_id")
+    target_cols = [
+        f"sample_{ms}ms"
+        for ms in range(15_000, 44_501, int(LABEL_INTERVAL * 1_000))
+    ]
+
+    labels: Dict[int, np.ndarray] = {}
     for song_id in valence_df.index:
-        arousal = arousal_df.loc[song_id, target_cols].values.astype('float32')  # (60)
-        valence = valence_df.loc[song_id, target_cols].values.astype('float32')  # (60)
-
-        label = np.stack([arousal, valence], axis=1)  # (60, 2)
-        labels[int(song_id)] = label
-
+        arousal = arousal_df.loc[song_id, target_cols].to_numpy(dtype=np.float32)
+        valence = valence_df.loc[song_id, target_cols].to_numpy(dtype=np.float32)
+        labels[int(song_id)] = np.stack([arousal, valence], axis=1)
     return labels
 
-def to_numpy(value):
+
+def to_numpy(value) -> np.ndarray:
     if isinstance(value, torch.Tensor):
         return value.detach().cpu().numpy()
     return np.asarray(value)
 
-def plot_line_graph(data):
-    plt.figure(figsize=(10, 4))
-    plt.plot(data)
-    plt.show()
-
-def plot_train_test_loss(results):
-    """
-    绘制训练误差和测试误差随 epoch 变化的曲线。
-
-    Args:
-        results: train() 返回的字典，包含 train_loss 和 test_loss。
-    """
-    train_losses = results["train_loss"]
-    test_losses = results["test_loss"]
-
-    epochs = range(1, len(train_losses) + 1)
-
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-
-    # 训练误差
-    axes[0].plot(epochs, train_losses, marker="o", label="Train Loss")
-    axes[0].set_title("Training Loss")
-    axes[0].set_xlabel("Epoch")
-    axes[0].set_ylabel("MSE Loss")
-    axes[0].set_xticks(list(epochs))
-    axes[0].grid(True, linestyle="--", alpha=0.5)
-    axes[0].legend()
-
-    # 测试误差
-    axes[1].plot(epochs, test_losses, marker="o", color="orange", label="Test Loss")
-    axes[1].set_title("Test Loss")
-    axes[1].set_xlabel("Epoch")
-    axes[1].set_ylabel("MSE Loss")
-    axes[1].set_xticks(list(epochs))
-    axes[1].grid(True, linestyle="--", alpha=0.5)
-    axes[1].legend()
-
-    fig.tight_layout()
-    plt.show()
 
 def plot_pred_label(x, pred, label=None):
+    """绘制 Arousal/Valence 预测曲线，输入去掉 batch 维后使用。"""
 
-    x = to_numpy(x)
     pred = to_numpy(pred)
-    # 去掉 batch 维度
     if pred.ndim == 3:
         pred = pred[0]
-
     if label is not None:
         label = to_numpy(label)
         if label.ndim == 3:
             label = label[0]
 
     fig, axes = plt.subplots(2, 1, figsize=(12, 8), sharex=True)
-
-    names = ["Arousal", "Valence"]
-
-    for i, name in enumerate(names):
-        axes[i].plot(x, pred[:, i], label="Prediction",
-                     marker="o", markersize=3)
-
+    for axis, name, column in zip(
+        axes, ("Arousal", "Valence"), (0, 1)
+    ):
+        axis.plot(x, pred[:, column], label="Prediction")
         if label is not None:
-            label = np.asarray(label)
-            axes[i].plot(x, label[:, i], label="Ground Truth",
-                         marker="o", markersize=3)
-
-        axes[i].set_title(name)
-        axes[i].set_ylabel("Value")
-        axes[i].grid(True, linestyle="--", alpha=0.5)
-        axes[i].legend()
-
-    axes[1].set_xlabel("Time")
+            axis.plot(x, label[:, column], "--", label="Ground Truth")
+        axis.set_title(name)
+        axis.set_ylabel("Value")
+        axis.grid(True, linestyle="--", alpha=0.4)
+        axis.legend()
+    axes[-1].set_xlabel("Time (seconds)")
     fig.tight_layout()
-    plt.show()
+    return fig
 
-def train_step(model, dataloader, loss_fn, optimizer, device):
-    model.train()
 
-    train_loss = 0.0
-    for batch, (X, y) in enumerate(dataloader):
-        X, y = X.to(device), y.to(device)
+def save_loss_plot(
+    train_losses,
+    eval_losses,
+    eval_epochs,
+    path,
+) -> None:
+    """保存轻量训练曲线；只有实际执行评估的 epoch 才画验证点。"""
 
-        y_pred = model(X)
-
-        loss = loss_fn(y_pred, y)
-        train_loss += loss.item()
-
-        optimizer.zero_grad()
-
-        loss.backward()
-
-        optimizer.step()
-
-    train_loss /= len(dataloader)
-
-    return train_loss
-
-def test_step(model, dataloader, loss_fn, device):
-    model.eval()
-
-    test_loss = 0.0
-    with torch.inference_mode():
-        for batch, (X, y) in enumerate(dataloader):
-            X, y = X.to(device), y.to(device)
-
-            y_pred = model(X)
-
-            loss = loss_fn(y_pred, y)
-            test_loss += loss.item()
-
-        test_loss /= len(dataloader)
-        return test_loss
-
-def train(model: torch.nn.Module,
-          train_dataloader: torch.utils.data.DataLoader,
-          test_dataloader: torch.utils.data.DataLoader,
-          optimizer: torch.optim.Optimizer,
-          loss_fn: torch.nn.Module,
-          epochs: int=5,
-          device: torch.device="cpu",
-          save_every: int=0) -> Dict[str, List]:
-    results = {"train_loss": [], "test_loss": []}
-
-    for epoch in tqdm(range(epochs)):
-        train_loss = train_step(model, train_dataloader, loss_fn, optimizer, device)
-        test_loss = test_step(model, test_dataloader, loss_fn, device)
-
-        print(f"Epoch: {epoch+1} | Train loss: {train_loss:.4f} | Test loss: {test_loss:.4f}")
-
-        results["train_loss"].append(train_loss)
-        results["test_loss"].append(test_loss)
-
-        if save_every > 0 and (epoch + 1) % save_every == 0:
-            save_model(model=model,
-                       target_dir=MODEL_DIR,
-                       model_name=f"rnn_epoch_{epoch + 1}.pth")
-
-    return results
-
-def save_model(model: torch.nn.Module, target_dir: str, model_name: str):
-    target_dir = Path(target_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    assert model_name.endswith(".pth") or model_name.endswith(".pt")
-    model_save_path = target_dir / model_name
-
-    print(f"Saving model to: {model_save_path}")
-    torch.save(obj=model.state_dict(), f=model_save_path)
+    fig, axis = plt.subplots(figsize=(8, 4))
+    axis.plot(range(1, len(train_losses) + 1), train_losses, label="Train")
+    if eval_losses:
+        axis.plot(eval_epochs, eval_losses, marker="o", label="Validation")
+    axis.set_xlabel("Epoch")
+    axis.set_ylabel("MSE loss")
+    axis.grid(True, linestyle="--", alpha=0.4)
+    axis.legend()
+    fig.tight_layout()
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=160)
+    plt.close(fig)
